@@ -48,7 +48,7 @@ Everything runs on the existing EC2 host (Amazon Linux 2023). There's no Docker.
 2. **Server:** run `sudo bash scripts/ec2-setup.sh`. It installs `python3.11` alongside the system Python and creates the `shipping` user, `/opt/shipping-module` and `/etc/shipping-module`. It doesn't touch chem-os, the email platform or the Next.js apps.
 3. **GitHub secrets:** add the secrets listed at the top of `.github/workflows/deploy.yml`.
 
-**Each deploy** happens on a push to `main`, or manually from the Actions tab. CI runs the tests, then `scripts/deploy.sh` runs on the server:
+**Each deploy** happens on a push to `development`, or manually from the Actions tab. CI runs the tests, then `scripts/deploy.sh` runs on the server:
 
 1. Unpacks the code into `/opt/shipping-module/releases/<timestamp>` and builds its virtualenv.
 2. Writes the settings to `/etc/shipping-module/shipping.env` (readable only by root and `shipping`).

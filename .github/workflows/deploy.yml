@@ -8,7 +8,7 @@ name: Deploy
 
 on:
   push:
-    branches: [main]
+    branches: [development]
   workflow_dispatch:
 
 concurrency:

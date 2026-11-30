@@ -12,7 +12,7 @@ How the MarineTraffic scraper is deployed and scheduled, why it is built this wa
 | When | A random moment between **09:00 and 09:30 IST**, and again between **17:00 and 17:30 IST**. |
 | Which ships | Every ship chem-os marks as `my_ship` in `shipwithid`, plus every ship in `mainshipdata` (146 at the time of writing). |
 | Database | The chem-os database on RDS. It writes `mainshipdata` and its own history tables, and reads `shipwithid`. Currently the **dev** database only. |
-| Deployed by | GitHub Actions on every push to `main`, over SSH, using the same approach as chem-os. |
+| Deployed by | GitHub Actions on every push to `development`, over SSH, using the same approach as chem-os. |
 | Footprint | 0 MB of memory and 0 CPU between runs. About 210 MB of disk. |
 
 ```
@@ -184,7 +184,7 @@ python3.11 --version
 
 ## 5. Deploying
 
-**Trigger:** push or merge to `main`, or *Actions → Deploy → Run workflow*.
+**Trigger:** push or merge to `development`, or *Actions → Deploy → Run workflow*.
 
 | Step | Where | What |
 |---|---|---|
@@ -242,7 +242,7 @@ The ship name shows as `-` when the run didn't fetch the particulars (that's mos
 
 ### Changing the schedule
 
-Edit `OnCalendar=` in `deploy/shipping-scrape.timer` and push to `main`. Examples:
+Edit `OnCalendar=` in `deploy/shipping-scrape.timer` and push to `development`. Examples:
 
 ```ini
 OnCalendar=*-*-* 09:00:00 Asia/Kolkata          # once a day
