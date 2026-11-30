@@ -29,7 +29,8 @@ TasksMax=64
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
-ProtectHome=true
+# tmpfs (not true): libpq probes ~/.postgresql/postgresql.crt and fails on EACCES, but accepts ENOENT.
+ProtectHome=tmpfs
 ProtectKernelTunables=true
 ProtectControlGroups=true
 RestrictSUIDSGID=true

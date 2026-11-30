@@ -129,7 +129,7 @@ Figures are for 146 ships. Measured values are marked; the rest are estimates.
 
 **The `shipping` service user** has no login shell and no home directory. It can read the release and its settings file and nothing else. The service also runs with these restrictions:
 - **Read-only system:** `ProtectSystem=strict`.
-- **No home directories:** `ProtectHome=true`.
+- **No home directories:** `ProtectHome=tmpfs` (home directories are hidden; `true` breaks the Postgres client's certificate lookup).
 - **Private temp folder:** `PrivateTmp=true`.
 - **No privilege gain:** `NoNewPrivileges=true`.
 
