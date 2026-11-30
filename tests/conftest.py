@@ -37,6 +37,8 @@ def settings():
         db_password=os.environ.get("TEST_DB_PASSWORD", "test"),
         db_sslmode="disable",
         db_connect_timeout=3,
+        batch_gap_seconds=0,
+        block_cooldown_seconds=0,
     )
 
 
@@ -111,14 +113,28 @@ class FakeClient:
     def __init__(self, behaviour=None):
         self.behaviour = behaviour or {}
         self.calls = []
+        self.static_calls = {}
+        self.known_ports_seen = []
+        self.sessions = 1
+        self.requests_made = 0
         self.closed = False
 
-    def fetch_vessel(self, ship_id):
+    def fetch_vessel(self, ship_id, static=True, known_ports=()):
         self.calls.append(ship_id)
+        self.static_calls[ship_id] = static
+        self.known_ports_seen.append(set(known_ports))
+        self.requests_made += 2
         outcome = self.behaviour.get(ship_id)
         if isinstance(outcome, Exception):
             raise outcome
-        return outcome or vessel_payload(ship_id)
+        data = outcome or vessel_payload(ship_id)
+        if not static:
+            data = {**data, "general": None, "summary": None}
+        data = {**data, "ports": {pid: p for pid, p in data["ports"].items() if pid not in known_ports}}
+        return data
+
+    def new_session(self):
+        self.sessions += 1
 
     def close(self):
         self.closed = True

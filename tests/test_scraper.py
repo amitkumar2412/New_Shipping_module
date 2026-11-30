@@ -5,10 +5,10 @@ from scraper import BlockedError, MarineTrafficClient, ScrapeError
 
 
 class FakeResponse:
-    def __init__(self, status, body=None, content_type="application/json"):
+    def __init__(self, status, body=None, content_type="application/json", headers=None):
         self.status_code = status
         self._body = body
-        self.headers = {"content-type": content_type}
+        self.headers = {"content-type": content_type, **(headers or {})}
 
     def json(self):
         if isinstance(self._body, Exception):
@@ -20,6 +20,7 @@ class FakeSession:
     """Returns queued responses for API paths; HTML warm-up requests always succeed."""
 
     instances = []
+    urls = []
 
     def __init__(self, routes):
         self.routes = routes
@@ -27,6 +28,7 @@ class FakeSession:
         FakeSession.instances.append(self)
 
     def get(self, url, headers=None, timeout=None):
+        FakeSession.urls.append(url)
         if "/ais/details/" in url:
             return FakeResponse(200, content_type="text/html")
         path = url.replace(scraper.BASE, "")
@@ -41,8 +43,9 @@ class FakeSession:
 def make_client(monkeypatch):
     def factory(routes):
         FakeSession.instances = []
+        FakeSession.urls = []
         monkeypatch.setattr(scraper.requests, "Session", lambda **kw: FakeSession(routes))
-        return MarineTrafficClient(retries=3, backoff=0, sleep=lambda s: None)
+        return MarineTrafficClient(retries=2, backoff=0, sleep=lambda s: None)
     return factory
 
 
@@ -65,11 +68,47 @@ def test_fetch_vessel_with_ports(make_client):
     assert data["ports"] == {10: {"name": "A"}, 11: None}
 
 
-def test_404_is_not_retried(make_client):
+def test_known_ports_and_particulars_are_not_requested(make_client):
+    routes = vessel_routes(7, {"departurePortId": 10, "arrivalPortId": 11})
+    routes["/en/ports/11/general"] = [FakeResponse(200, {"name": "B"})]
+    client = make_client(routes)
+    data = client.fetch_vessel(7, static=False, known_ports={10})
+    assert data["general"] is None and data["summary"] is None
+    assert data["ports"] == {11: {"name": "B"}}
+    # vessel page + position + voyage + one port
+    assert client.requests_made == 4
+    assert not any("/general" in u and "/vessels/" in u or "/summary" in u for u in FakeSession.urls)
+
+
+def test_page_is_loaded_once_per_session_not_per_ship(make_client):
+    routes = {**vessel_routes(7), **vessel_routes(8)}
+    client = make_client(routes)
+    client.fetch_vessel(7)
+    client.fetch_vessel(8)
+    pages = [u for u in FakeSession.urls if "/ais/details/" in u]
+    assert len(pages) == 1
+    client.new_session()
+    client.fetch_vessel(8)
+    assert len([u for u in FakeSession.urls if "/ais/details/" in u]) == 2
+
+
+def test_failed_port_is_not_requested_again(make_client):
+    routes = vessel_routes(7, {"departurePortId": 10})
+    routes["/en/ports/10/general"] = [FakeResponse(404)]
+    client = make_client(routes)
+    client.fetch_vessel(7)
+    before = client.requests_made
+    client.fetch_vessel(7, static=False)
+    assert client.requests_made - before == 2  # position + voyage, no port retry
+
+
+def test_404_is_not_retried_and_reports_status(make_client):
     routes = vessel_routes(7)
     routes["/en/vessels/7/general"] = [FakeResponse(404)]
-    with pytest.raises(ScrapeError, match="404"):
+    with pytest.raises(ScrapeError, match="HTTP 404 Not Found") as exc:
         make_client(routes).fetch_vessel(7)
+    assert (exc.value.status, exc.value.kind) == (404, "not_found")
+    assert len([u for u in FakeSession.urls if u.endswith("/general")]) == 1
 
 
 def test_transient_error_then_success(make_client):
@@ -78,23 +117,41 @@ def test_transient_error_then_success(make_client):
     assert make_client(routes).fetch_vessel(7)["general"]["name"] == "ALPHA"
 
 
-def test_blocked_on_every_attempt_raises_blocked_error(make_client):
+def test_persistent_server_error_reports_status_and_attempts(make_client):
+    routes = vessel_routes(7)
+    routes["/en/vessels/7/general"] = [FakeResponse(502)]
+    with pytest.raises(ScrapeError, match=r"HTTP 502 Bad Gateway.*after 2 attempts") as exc:
+        make_client(routes).fetch_vessel(7)
+    assert (exc.value.status, exc.value.kind) == (502, "server_error")
+    assert not isinstance(exc.value, BlockedError)
+
+
+def test_block_is_never_retried(make_client):
     routes = vessel_routes(7)
     routes["/en/vessels/7/general"] = [FakeResponse(403)]
     client = make_client(routes)
-    with pytest.raises(BlockedError):
+    with pytest.raises(BlockedError, match="HTTP 403 Forbidden") as exc:
         client.fetch_vessel(7)
-    # Each block discards the session and starts a fresh one.
-    assert len(FakeSession.instances) == 4
-    assert all(s.closed for s in FakeSession.instances[:-1])
+    assert (exc.value.status, exc.value.kind) == (403, "blocked")
+    assert client.requests_made == 2  # vessel page + one API call, no retry
 
 
-def test_mixed_failures_are_plain_scrape_errors(make_client):
+def test_rate_limit_reports_retry_after(make_client):
     routes = vessel_routes(7)
-    routes["/en/vessels/7/general"] = [FakeResponse(403), FakeResponse(500), FakeResponse(500)]
-    with pytest.raises(ScrapeError) as exc:
+    routes["/en/vessels/7/general"] = [FakeResponse(429, headers={"retry-after": "90"})]
+    with pytest.raises(BlockedError) as exc:
         make_client(routes).fetch_vessel(7)
-    assert not isinstance(exc.value, BlockedError)
+    assert (exc.value.status, exc.value.kind, exc.value.retry_after) == (429, "rate_limited", 90)
+
+
+def test_html_with_status_200_is_a_challenge_block(make_client):
+    routes = vessel_routes(7)
+    routes["/en/vessels/7/general"] = [FakeResponse(200, content_type="text/html; charset=UTF-8")]
+    client = make_client(routes)
+    with pytest.raises(BlockedError, match="HTTP 200 but text/html") as exc:
+        client.fetch_vessel(7)
+    assert (exc.value.status, exc.value.kind) == (200, "challenge")
+    assert client.requests_made == 2
 
 
 def test_invalid_json_is_retried(make_client):
@@ -108,11 +165,3 @@ def test_empty_general_is_an_error(make_client):
     routes["/en/vessels/7/general"] = [FakeResponse(200, {})]
     with pytest.raises(ScrapeError, match="empty"):
         make_client(routes).fetch_vessel(7)
-
-
-def test_port_cache(make_client):
-    routes = vessel_routes(7)
-    routes["/en/ports/10/general"] = [FakeResponse(200, {"name": "A"}), FakeResponse(500)]
-    client = make_client(routes)
-    assert client.get_port(10, 7) == {"name": "A"}
-    assert client.get_port(10, 7) == {"name": "A"}  # second call would get 500 if not cached

@@ -149,12 +149,17 @@ class Store:
             result["backfilled"] = sorted(r[0] for r in cur.fetchall())
         return result
 
-    def ships_to_scrape(self, skip_recent_hours=0):
+    def ships_to_scrape(self, skip_recent_hours=0, stationary_skip_hours=0, stationary_speed=0.5):
         """Active ships for this run: my-ships first, then the ones waiting longest.
 
-        Ships successfully scraped in the last `skip_recent_hours` are left out, so
-        a run that follows soon after another (a manual run, or a missed run
-        caught up after a reboot) doesn't scrape them twice.
+        Left out:
+        - ships successfully scraped in the last `skip_recent_hours`, so a run that
+          follows soon after another (a manual run, or a missed run caught up after a
+          reboot) doesn't scrape them twice;
+        - ships that are not my-ships, were last seen moving slower than
+          `stationary_speed` knots, and were scraped successfully in the last
+          `stationary_skip_hours`: a ship at anchor or in port gains nothing from a
+          second scrape a few hours later. (0 turns this off.)
         """
         with self.db.transaction() as cur:
             cur.execute(
@@ -163,13 +168,40 @@ class Store:
                    LEFT JOIN LATERAL (
                        SELECT MAX(scraped_at) AS last_ok FROM scrape_log l WHERE l.ship_id = s.ship_id AND l.ok = 1
                    ) l ON TRUE
+                   LEFT JOIN LATERAL (
+                       SELECT speed FROM positions p WHERE p.ship_id = s.ship_id ORDER BY position_ts DESC LIMIT 1
+                   ) p ON TRUE
                    WHERE s.active = 1
                      AND (l.last_ok IS NULL
-                          OR l.last_ok::timestamptz < now() - make_interval(hours => %s))
+                          OR (l.last_ok::timestamptz < now() - make_interval(hours => %(recent)s)
+                              AND NOT (s.my_ship = 0
+                                       AND p.speed IS NOT NULL AND p.speed < %(speed)s
+                                       AND l.last_ok::timestamptz >= now() - make_interval(hours => %(still)s))))
                    ORDER BY s.my_ship DESC, l.last_ok NULLS FIRST, s.ship_id""",
-                (skip_recent_hours,),
+                {"recent": skip_recent_hours, "still": stationary_skip_hours, "speed": stationary_speed},
             )
             return [r[0] for r in cur.fetchall()]
+
+    def static_due(self, ship_ids, refresh_hours):
+        """Ships whose particulars (vessels row) are missing or older than `refresh_hours`."""
+        if not ship_ids:
+            return set()
+        with self.db.transaction() as cur:
+            cur.execute(
+                """SELECT i.ship_id
+                   FROM unnest(%s::integer[]) AS i(ship_id)
+                   LEFT JOIN vessels v ON v.ship_id = i.ship_id
+                   WHERE v.ship_id IS NULL
+                      OR v.updated_at::timestamptz < now() - make_interval(hours => %s)""",
+                (list(ship_ids), refresh_hours),
+            )
+            return {r[0] for r in cur.fetchall()}
+
+    def known_port_ids(self):
+        """Ports already stored; their details never change, so they are not looked up again."""
+        with self.db.transaction() as cur:
+            cur.execute("SELECT port_id FROM shippingport")
+            return {r[0] for r in cur.fetchall()}
 
     def run_summary(self, hours=24):
         """Scrape attempts in the last `hours`: totals, and the latest error per failing ship."""
@@ -183,13 +215,21 @@ class Store:
             )
             totals = dict(cur.fetchone())
             cur.execute(
-                """SELECT DISTINCT ON (ship_id) ship_id, scraped_at, error
+                """SELECT DISTINCT ON (ship_id) ship_id, scraped_at, error, http_status, error_kind
                    FROM scrape_log
                    WHERE scraped_at::timestamptz > now() - make_interval(hours => %s) AND ok = 0
                    ORDER BY ship_id, scraped_at DESC""",
                 (hours,),
             )
             totals["failures"] = [dict(r) for r in cur.fetchall()]
+            cur.execute(
+                """SELECT COALESCE(error_kind, 'error') AS kind, http_status, COUNT(*) AS n
+                   FROM scrape_log
+                   WHERE scraped_at::timestamptz > now() - make_interval(hours => %s) AND ok = 0
+                   GROUP BY 1, 2 ORDER BY n DESC""",
+                (hours,),
+            )
+            totals["failure_kinds"] = [dict(r) for r in cur.fetchall()]
             cur.execute("SELECT COUNT(*) AS n, COALESCE(SUM(my_ship), 0) AS mine FROM ships WHERE active = 1")
             row = cur.fetchone()
             totals["tracked"], totals["tracked_my_ships"] = row["n"], row["mine"]
@@ -210,13 +250,12 @@ class Store:
     def _save(self, cur, ship_id, data):
         """Writes one scrape result. Returns True if a new AIS position was stored."""
         t = now_utc()
-        g = data["general"]
-        s = data["summary"] or {}
-        p = data["position"] or {}
-        v = data["voyage"] or {}
-        ports = data["ports"]
+        if data.get("general"):
+            self._save_vessel(cur, ship_id, data["general"], data.get("summary") or {}, t)
+        return self._save_tracking(cur, ship_id, data, t)
+
+    def _save_vessel(self, cur, ship_id, g, s, t):
         ct = g.get("commercial_type") or {}
-        new_position = False
 
         cur.execute(
             """INSERT INTO vessels (
@@ -268,6 +307,13 @@ class Store:
             ),
         )
 
+    def _save_tracking(self, cur, ship_id, data, t):
+        """Ports, position, voyage, snapshot and log row. Returns True if a new position was stored."""
+        p = data["position"] or {}
+        v = data["voyage"] or {}
+        ports = data["ports"]
+        new_position = False
+
         for pid, port in ports.items():
             if port:
                 country = port.get("country") or {}
@@ -304,8 +350,15 @@ class Store:
             new_position = cur.rowcount > 0
 
         if v:
-            dep = ports.get(v.get("departurePortId")) or {}
-            arr = ports.get(v.get("arrivalPortId")) or {}
+            # Ports we already store aren't looked up again, so take their names from the table.
+            stored = {}
+            wanted = [pid for pid in (v.get("departurePortId"), v.get("arrivalPortId"))
+                      if pid is not None and not ports.get(pid)]
+            if wanted:
+                cur.execute("SELECT port_id, name, unlocode FROM shippingport WHERE port_id = ANY(%s)", (wanted,))
+                stored = {r["port_id"]: r for r in cur.fetchall()}
+            dep = ports.get(v.get("departurePortId")) or stored.get(v.get("departurePortId")) or {}
+            arr = ports.get(v.get("arrivalPortId")) or stored.get(v.get("arrivalPortId")) or {}
             cur.execute(
                 """INSERT INTO voyages (
                     ship_id, departure_port_id, departure_port_name, departure_unlocode,
@@ -349,8 +402,10 @@ class Store:
     def log_error(self, ship_id, error):
         with self.db.transaction() as cur:
             cur.execute(
-                "INSERT INTO scrape_log (ship_id, scraped_at, ok, error) VALUES (%s, %s, 0, %s)",
-                (ship_id, now_utc(), str(error)[:2000]),
+                "INSERT INTO scrape_log (ship_id, scraped_at, ok, error, http_status, error_kind) "
+                "VALUES (%s, %s, 0, %s, %s, %s)",
+                (ship_id, now_utc(), str(error)[:2000],
+                 getattr(error, "status", None), getattr(error, "kind", None)),
             )
 
     # ---- reading -----------------------------------------------------------

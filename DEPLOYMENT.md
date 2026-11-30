@@ -55,12 +55,19 @@ The morning run shows where each ship got to overnight. The evening run shows th
    - Ships no longer flagged in chem-os drop back to normal. They stay tracked.
    - Ships in `mainshipdata` missing from the watch list are added.
    - A ship removed by hand (`main.py remove`) is never re-added.
-3. **Choose the ships:** every active ship, **my-ships first**, then the ship waiting longest. A ship scraped successfully in the last `SKIP_RECENT_HOURS` (2) is skipped. That stops a manual run followed by a timer run from scraping it twice.
-4. **Scrape one ship at a time.** There's a random 3–8 second pause between ships. Each ship's data is saved in one database transaction.
+3. **Choose the ships:** every active ship that is due, **my-ships first**, then the ship waiting longest. Two kinds are left out:
+   - A ship scraped successfully in the last `SKIP_RECENT_HOURS` (2). That stops a manual run followed by a timer run from scraping it twice.
+   - A ship that is not a my-ship, was last seen moving slower than 0.5 knots, and was scraped in the last `STATIONARY_SKIP_HOURS` (20). A parked or anchored ship is scraped once a day instead of twice. My-ships always get both runs.
+4. **Scrape in batches.** Ships are scraped one at a time, in batches of `BATCH_SIZE` (20), with a random 3–8 second pause between ships. Between batches there is a pause of about `BATCH_GAP_SECONDS` (240, randomised ±25%), and each batch starts a fresh MarineTraffic session. Each ship's data is saved in one database transaction. A normal ship costs 2 requests (position and voyage):
+   - The vessel page is loaded once per batch, not once per ship.
+   - Particulars (`general`, `summary`) are fetched only when the ship is new or its stored copy is older than `STATIC_REFRESH_HOURS` (168).
+   - Ports are looked up once ever, because they're stored in `shippingport`. The voyage takes the port names from that table.
 5. **Stop early** if any of these happens:
    - MarineTraffic blocks `MAX_CONSECUTIVE_BLOCKS` (3) ships in a row.
-   - The run reaches `MAX_RUN_MINUTES` (240).
+   - The run reaches `MAX_RUN_MINUTES` (240) or `MAX_REQUESTS_PER_RUN` (1500).
    - systemd stops the service. The ship in progress is finished first.
+
+   A block (HTTP 403, 429 or 503, or a challenge page returned with HTTP 200) is never retried. The run waits `BLOCK_COOLDOWN_SECONDS` (120, or the site's `Retry-After` if longer), starts a fresh session, and goes on to the next ship. Other failures (network errors, 5xx) are retried once.
 6. **Exit:**
    - **Code 0** if the run completed. Individual ship failures are normal (for example a wrong ship id) and are recorded in `scrape_log`.
    - **Code 2** if the run stopped early or every ship failed. systemd then marks the run as *failed*.
@@ -72,11 +79,11 @@ The morning run shows where each ship got to overnight. The evening run shows th
 | `mainshipdata` | Latest state of each ship, overwritten. This is the table chem-os reads. |
 | `positions` | A new row whenever the ship's AIS position has changed. This builds the route over time. |
 | `voyages` | A new row when the voyage or ETA changes; otherwise progress is updated. |
-| `vessels`, `shippingport` | Latest particulars and port lookup. |
+| `vessels`, `shippingport` | Latest particulars (refreshed weekly) and port lookup (stored once per port). |
 | `snapshots` | Raw JSON of every scrape. |
-| `scrape_log` | One row per attempt: success or failure, with the error. |
+| `scrape_log` | One row per attempt: success or failure, with the error, the HTTP status and a failure kind (`blocked`, `rate_limited`, `challenge`, `not_found`, `server_error`, `network`). |
 
-**Route accuracy:** twice a day gives about two points per ship per day. That's enough to show the general route, progress and ETA. The line between points is straight, and points are roughly 200–400 km apart at sea. For a more detailed track, shorten the schedule; see [Changing the schedule](#changing-the-schedule).
+**Route accuracy:** a moving ship gets up to two points per day, a parked one about one. That's enough to show the general route, progress and ETA. The line between points is straight, and points are roughly 200–400 km apart at sea. For a more detailed track, shorten the schedule; see [Changing the schedule](#changing-the-schedule). Each run costs about 300 requests for 146 ships, so the daily load grows with the number of runs.
 
 ---
 
@@ -89,9 +96,11 @@ Figures are for 146 ships. Measured values are marked; the rest are estimates.
 | Memory between runs | **0** | No process is running. |
 | Memory during a run | Hard cap 400 MB (`MemoryMax`) | One Python process; the actual use is expected to be far below the cap. |
 | CPU | ≤ 50% of one core, low priority (`Nice=10`, `CPUWeight=20`) | It mostly waits on the network. |
-| Run time | About 25–35 minutes, twice a day | About 10–15 seconds per ship, including the polite pause. |
+| Run time | About 45–60 minutes, twice a day | About 8–10 seconds per ship (2 requests plus the polite pause), plus 7 gaps of about 4 minutes between the 8 batches of 20. |
 | Disk | About 160 MB (measured: 78 MB per release, 2 kept) plus Python 3.11 (about 50 MB) | Fixed size; old releases are deleted on deploy. Logs go to the system journal, which has a size limit. |
-| Requests to MarineTraffic | About 1,500 a day (146 ships × about 5 requests × 2 runs) | One ship at a time. Port lookups are cached for 24 hours. |
+| Requests to MarineTraffic | About 300 per run, so about 500–650 a day (estimate: 146 ships × 2 requests, plus 1 page per batch, plus weekly particulars refresh) | The very first run on an empty database costs more (about 1,000), because every ship needs its particulars and ports. A hard cap of 1,500 per run applies. |
+| Request pacing | About 15 requests a minute for about 3 minutes, then about 4 minutes of silence | Never more than about 45 requests in any 5-minute window. One ship at a time, with 3–8 s pauses and 0.5–1.5 s between a ship's calls. |
+| Blocked or rate limited | Never retried; 2-minute cooldown (or `Retry-After`), then a fresh session | The run stops after 3 blocked ships in a row, which costs about 3 requests, not dozens. |
 | Database load | About 300 small transactions a day | Negligible for RDS. |
 | Database growth | Mostly `snapshots`, an estimated 1–2 GB a year | See [Known limitations](#8-known-limitations-and-next-steps). |
 | Extra AWS cost | $0 | Uses the existing EC2 instance and RDS database. |
@@ -218,12 +227,18 @@ A healthy morning run looks like this in the journal:
 
 ```
 INFO tracker.run Added 1 new my-ship(s) from shipwithid: [314687]
-INFO tracker.run Run starting: 146 ship(s) to scrape
-INFO tracker.run 314687 MY TANKER | Underway using Engine | lat=… lon=… spd=12.8 | NEW position | 9.4s
+INFO tracker.run Run starting: 118 ship(s) to scrape in 6 batch(es) of up to 20; particulars needed for 9, 212 port(s) already known
+INFO tracker.run 314687 - | Underway using Engine | lat=… lon=… spd=12.8 | NEW position | 3.1s
 …
-INFO tracker.run Run finished: 145/146 ok, 31.2 min
+INFO tracker.run Batch 1/6 done (41 requests so far); next batch in 231s
+…
+INFO tracker.run Run finished: 117/118 ok, 262 requests, 38.4 min
 WARNING tracker.run Failed ships: [123456]
 ```
+
+The ship name shows as `-` when the run didn't fetch the particulars (that's most ships, most of the time). It's still stored in `vessels` and `mainshipdata`.
+
+`shipping status` also lists failures by kind and HTTP status, for example `failures: rate_limited (HTTP 429) x2, not_found (HTTP 404) x1`.
 
 ### Changing the schedule
 
@@ -236,7 +251,20 @@ OnCalendar=*-*-* 00/3:00:00 Asia/Kolkata        # every 3 hours (finer route)
 
 ### Changing settings
 
-The settings file is rewritten from GitHub secrets on every deploy. Optional settings such as `SKIP_RECENT_HOURS`, `MAX_RUN_MINUTES`, `MAX_CONSECUTIVE_BLOCKS` and `SCRAPER_TIMEOUT` use the defaults in `config.py`. To change one permanently, add a `printf` line for it in the *Build release and settings* step of `.github/workflows/deploy.yml`. An edit to `/etc/shipping-module/shipping.env` on the server only lasts until the next deploy.
+The settings file is rewritten from GitHub secrets on every deploy. Optional settings use the defaults in `config.py`:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `BATCH_SIZE` | 20 | Ships per batch |
+| `BATCH_GAP_SECONDS` | 240 | Pause between batches (randomised ±25%) |
+| `BLOCK_COOLDOWN_SECONDS` | 120 | Wait after a block or rate limit (the `Retry-After` is used if longer) |
+| `MAX_REQUESTS_PER_RUN` | 1500 | Hard cap on requests to MarineTraffic in one run |
+| `STATIC_REFRESH_HOURS` | 168 | How often vessel particulars are re-fetched |
+| `STATIONARY_SKIP_HOURS` | 20 | A parked non-my-ship is scraped at most this often (0 turns it off) |
+| `STATIONARY_SPEED_KNOTS` | 0.5 | Below this speed a ship counts as parked |
+| `SKIP_RECENT_HOURS`, `MAX_RUN_MINUTES`, `MAX_CONSECUTIVE_BLOCKS`, `SCRAPER_TIMEOUT` | 2, 240, 3, 30 | See above |
+
+To change one permanently, add a `printf` line for it in the *Build release and settings* step of `.github/workflows/deploy.yml`. An edit to `/etc/shipping-module/shipping.env` on the server only lasts until the next deploy.
 
 ---
 
@@ -244,7 +272,8 @@ The settings file is rewritten from GitHub secrets on every deploy. Optional set
 
 | Symptom | Likely cause | What to do |
 |---|---|---|
-| `blocked … on all 3 attempts` and the run stops early | MarineTraffic or Cloudflare is blocking the server's IP | Wait for the next run. If it keeps happening, set `SHIPPING_SCRAPER_PROXY` and redeploy. |
+| `HTTP 403`, `HTTP 429` or `challenge page` in the log, and the run stops early | MarineTraffic or Cloudflare is blocking or rate limiting the server's IP | Nothing is retried, so no extra load is added. Wait for the next run. If it keeps happening, set `SHIPPING_SCRAPER_PROXY` and redeploy, or lower `BATCH_SIZE` and raise `BATCH_GAP_SECONDS`. |
+| `reached MAX_REQUESTS_PER_RUN` | More ships than expected, or many failures | Check `shipping status` for what's failing; raise the cap only if the ship count has really grown. |
 | `Cannot reach the database` | RDS security group, wrong host, or wrong password | Test with `timeout 5 bash -c '</dev/tcp/<DB_HOST>/5432' && echo ok`; check the secrets. |
 | Deploy fails at `migrate` with a permission error | Section 5 of `grants.sql` hasn't been run | See [4.1](#41-database-rds-run-by-an-admin). |
 | chem-os ship screens empty after the DB setup | Section 4 of `grants.sql` hasn't been run | Grant chem-os's user `SELECT` on `mainshipdata`. |
@@ -264,7 +293,7 @@ The settings file is rewritten from GitHub secrets on every deploy. Optional set
 | **Dev database only** | Prod chem-os is on an older build without the ship features. | When prod gets them, add a second deployment for the prod database. Keep it to one scraper per ship list, so MarineTraffic isn't hit twice. |
 | **Coarse routes** | Two points per day. | Shorten the timer's schedule if detailed tracks are needed. |
 | **Unofficial endpoints** | MarineTraffic can block the scraper or change these endpoints at any time, and their terms of service don't allow scraping. | Repeated blocks stop the run cleanly. For critical use, consider MarineTraffic's official API. |
-| **Untested against the live site from EC2** | Blocking can't be ruled out until the first real run. | After the first deploy, run `shipping run 314687`. |
+| **Untested against the live site from EC2** | Blocking can't be ruled out until the first real run. The scraper now loads the vessel page once per batch instead of once per ship; that is untested against MarineTraffic and relies on its Cloudflare cookies being site-wide. | After the first deploy, run `shipping run 314687 459221`, then one full run, and read `shipping status`. If you see `challenge` or `blocked` failures, lower `BATCH_SIZE`. |
 
 ---
 
@@ -277,12 +306,14 @@ The settings file is rewritten from GitHub secrets on every deploy. Optional set
   - The original pointed at a hardcoded, malformed host. Settings are now read from the environment and validated at startup, failing immediately with a clear message.
 - **chem-os integration:** my-ships are synced from `shipwithid` and scraped first. Every `mainshipdata` ship is tracked.
 - **Scraper:**
-  - It now recognises when it's being blocked and stops the run instead of hammering MarineTraffic.
-  - Proxy support, configurable timeouts, a bounded 24-hour port cache.
+  - It now recognises when it's being blocked, including a Cloudflare challenge returned with HTTP 200, and never retries a block. The run cools down, starts a fresh session, and stops after 3 blocked ships in a row.
+  - Ships are scraped in batches of 20 with a gap between batches, with a hard cap on requests per run.
+  - It makes only the requests it needs: 2 per ship in normal running (particulars weekly, ports stored once, one page load per batch), and parked ships are scraped once a day.
+  - Proxy support, configurable timeouts, and errors that carry the real HTTP status and a failure kind.
   - Empty or invalid responses are treated as errors.
 - **Safety:** a run lock (no overlapping runs), a maximum run time, clean shutdown, and a separate least-privilege database user (`sql/grants.sql`).
 - **Removed:** the FastAPI read API (chem-os already serves the same data from the database), Docker, the always-running worker, and the committed sample CSV. A live database password had been committed to `.env.example`. It was removed, but **it remains in git history and must be rotated.**
 - **Quality:**
   - Pinned dependencies.
-  - 41 tests against a real Postgres 17.
+  - 52 tests, 30 of them against a real Postgres 17.
   - The full setup and deploy was rehearsed on Amazon Linux 2023 with systemd 252: setup, deploy, redeploy with release cleanup, the timer's IST schedule, and a run through systemd. That rehearsal used a dead proxy, so it made no live MarineTraffic requests.

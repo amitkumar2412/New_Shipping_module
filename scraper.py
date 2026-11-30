@@ -1,54 +1,96 @@
-"""Fetches vessel data from MarineTraffic's JSON endpoints (the same ones the vessel page calls)."""
+"""Fetches vessel data from MarineTraffic's JSON endpoints (the same ones the vessel page calls).
+
+Every request is deliberate: the HTML page is loaded once per session (not per ship),
+particulars that never change are fetched only when due, port lookups are skipped for
+ports we already store, and a block or rate limit is never retried on the spot.
+"""
 import random
 import time
+from http import HTTPStatus
 
 from curl_cffi import requests
 
 BASE = "https://www.marinetraffic.com"
 VESSEL_ENDPOINTS = ("general", "summary", "position", "voyage")
+# Particulars that rarely change; fetched only when the stored copy is due for a refresh.
+STATIC_ENDPOINTS = ("general", "summary")
 BLOCK_STATUSES = (403, 429, 503)
-PORT_CACHE_TTL = 24 * 3600
-PORT_CACHE_MAX = 5000
+MAX_RETRY_AFTER = 600
+
+
+def status_text(status):
+    try:
+        return f"HTTP {status} {HTTPStatus(status).phrase}"
+    except ValueError:
+        return f"HTTP {status}"
 
 
 class ScrapeError(Exception):
-    pass
+    """A failed scrape. `status` is the HTTP status when there was one; `kind` says what went wrong."""
+
+    def __init__(self, message, status=None, kind="error"):
+        super().__init__(message)
+        self.status = status
+        self.kind = kind
 
 
 class BlockedError(ScrapeError):
-    """MarineTraffic refused every attempt with 403/429/503: we are blocked or rate limited."""
+    """MarineTraffic refused us (403/429/503) or answered with a challenge page instead of JSON."""
+
+    def __init__(self, message, status=None, kind="blocked", retry_after=None):
+        super().__init__(message, status, kind)
+        self.retry_after = retry_after
+
+
+def _retry_after(headers):
+    try:
+        seconds = float(headers.get("retry-after"))
+    except (TypeError, ValueError):
+        return None
+    return min(max(seconds, 0), MAX_RETRY_AFTER)
 
 
 class MarineTrafficClient:
-    def __init__(self, retries=3, backoff=5.0, timeout=30, proxy=None, sleep=time.sleep):
+    def __init__(self, retries=2, backoff=5.0, timeout=30, proxy=None, sleep=time.sleep):
         self.retries = retries
         self.backoff = backoff
         self.timeout = timeout
         self.proxy = proxy
         self._sleep = sleep
-        self._port_cache = {}
+        self.requests_made = 0
+        self._failed_ports = set()
         self.session = None
-        self._new_session()
+        self.new_session()
 
-    def _new_session(self):
+    def new_session(self):
+        """Starts a fresh browser-like session; the next request loads the HTML page again."""
         if self.session is not None:
             self.session.close()
         # Chrome TLS fingerprint impersonation is what gets us past Cloudflare.
         proxies = {"http": self.proxy, "https": self.proxy} if self.proxy else None
         self.session = requests.Session(impersonate="chrome", proxies=proxies)
-        self._warmed = set()
+        self._warmed = False
 
     def close(self):
         if self.session is not None:
             self.session.close()
             self.session = None
 
+    def _get(self, url, **kwargs):
+        self.requests_made += 1
+        return self.session.get(url, timeout=self.timeout, **kwargs)
+
     def _warm_up(self, ship_id):
-        """Load the HTML page once so the session carries Cloudflare cookies, like a real visit."""
-        if ship_id in self._warmed:
+        """Loads one vessel page per session so it carries Cloudflare cookies, like a real visit."""
+        if self._warmed:
             return
-        self.session.get(self._page_url(ship_id), timeout=self.timeout)
-        self._warmed.add(ship_id)
+        r = self._get(self._page_url(ship_id))
+        if r.status_code in BLOCK_STATUSES:
+            raise BlockedError(
+                f"vessel page: {status_text(r.status_code)}", r.status_code,
+                retry_after=_retry_after(r.headers),
+            )
+        self._warmed = True
 
     @staticmethod
     def _page_url(ship_id):
@@ -61,63 +103,75 @@ class MarineTrafficClient:
             "Referer": self._page_url(ship_id),
         }
         last = None
-        blocked = 0
         for attempt in range(1, self.retries + 1):
             try:
                 self._warm_up(ship_id)
-                r = self.session.get(BASE + path, headers=headers, timeout=self.timeout)
-                if r.status_code == 200 and "json" in r.headers.get("content-type", ""):
+                r = self._get(BASE + path, headers=headers)
+            except BlockedError:
+                raise
+            except Exception as e:  # network errors
+                last = ScrapeError(f"{path}: network error {e!r}", kind="network")
+            else:
+                status = r.status_code
+                content_type = r.headers.get("content-type", "")
+                if status == 200 and "json" in content_type:
                     try:
                         return r.json()
                     except ValueError:
-                        last = "HTTP 200 with invalid JSON"
-                elif r.status_code == 404:
-                    raise ScrapeError(f"{path}: 404 not found (wrong ship id?)")
+                        last = ScrapeError(f"{path}: HTTP 200 with invalid JSON", 200, "invalid_json")
+                elif status == 200:
+                    # A Cloudflare challenge page comes back as 200 HTML, not as an error status.
+                    raise BlockedError(
+                        f"{path}: HTTP 200 but {content_type or 'no content type'} instead of JSON "
+                        "(challenge page)", 200, "challenge",
+                    )
+                elif status == 404:
+                    raise ScrapeError(f"{path}: {status_text(404)} (wrong ship id?)", 404, "not_found")
+                elif status in BLOCK_STATUSES:
+                    # Never retried here: the caller cools down and starts a new session.
+                    kind = "rate_limited" if status == 429 else "blocked"
+                    raise BlockedError(
+                        f"{path}: {status_text(status)} ({kind.replace('_', ' ')})", status, kind,
+                        retry_after=_retry_after(r.headers),
+                    )
+                elif 400 <= status < 500 and status != 408:
+                    raise ScrapeError(f"{path}: {status_text(status)}", status, "client_error")
                 else:
-                    last = f"HTTP {r.status_code}"
-                    if r.status_code in BLOCK_STATUSES:
-                        blocked += 1
-                        self._new_session()  # blocked or rate limited: start fresh
-            except ScrapeError:
-                raise
-            except Exception as e:  # network errors
-                last = repr(e)
+                    last = ScrapeError(f"{path}: {status_text(status)}", status, "server_error")
             if attempt < self.retries:
                 self._sleep(self.backoff * attempt + random.uniform(0, 2))
-        if blocked == self.retries:
-            raise BlockedError(f"{path}: blocked on all {self.retries} attempts ({last})")
-        raise ScrapeError(f"{path}: failed after {self.retries} attempts ({last})")
+        raise ScrapeError(f"{last} (after {self.retries} attempts)", last.status, last.kind)
 
     def get_port(self, port_id, ship_id):
-        if port_id is None:
-            return None
-        cached = self._port_cache.get(port_id)
-        if cached is not None and time.monotonic() - cached[0] < PORT_CACHE_TTL:
-            return cached[1]
-        port = self._get_json(f"/en/ports/{port_id}/general", ship_id)
-        if len(self._port_cache) >= PORT_CACHE_MAX:
-            self._port_cache.clear()
-        self._port_cache[port_id] = (time.monotonic(), port)
-        return port
+        return self._get_json(f"/en/ports/{port_id}/general", ship_id)
 
-    def fetch_vessel(self, ship_id):
-        """Returns {'general':..., 'summary':..., 'position':..., 'voyage':..., 'ports': {...}}."""
-        data = {}
+    def fetch_vessel(self, ship_id, static=True, known_ports=()):
+        """Returns {'general':..., 'summary':..., 'position':..., 'voyage':..., 'ports': {...}}.
+
+        With `static=False` only the position and voyage are requested ('general' and
+        'summary' come back as None). Ports in `known_ports` are not looked up again.
+        """
+        data = {"general": None, "summary": None}
         for ep in VESSEL_ENDPOINTS:
+            if not static and ep in STATIC_ENDPOINTS:
+                continue
             data[ep] = self._get_json(f"/en/vessels/{ship_id}/{ep}", ship_id)
             self._sleep(random.uniform(0.5, 1.5))
-        if not isinstance(data["general"], dict) or not data["general"]:
-            raise ScrapeError(f"/en/vessels/{ship_id}/general: empty response")
+        if static and (not isinstance(data["general"], dict) or not data["general"]):
+            raise ScrapeError(f"/en/vessels/{ship_id}/general: empty response", 200, "empty")
         voyage = data["voyage"] if isinstance(data["voyage"], dict) else {}
         ports = {}
         for key in ("departurePortId", "arrivalPortId", "previousDeparturePortId"):
             pid = voyage.get(key)
-            if pid is not None:
-                try:
-                    ports[pid] = self.get_port(pid, ship_id)
-                except BlockedError:
-                    raise
-                except ScrapeError:
-                    ports[pid] = None
+            if pid is None or pid in known_ports or pid in ports or pid in self._failed_ports:
+                continue
+            try:
+                ports[pid] = self.get_port(pid, ship_id)
+            except BlockedError:
+                raise
+            except ScrapeError:
+                self._failed_ports.add(pid)
+                ports[pid] = None
+            self._sleep(random.uniform(0.5, 1.5))
         data["ports"] = ports
         return data

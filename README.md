@@ -22,12 +22,14 @@ There is no always-running process. A systemd timer starts one scrape run twice 
 **Each run:**
 
 1. **Syncs the watch list.** It adds every ship chem-os flags `my_ship` in `shipwithid`, and every ship in `mainshipdata`. A ship added to a purchase during the day is picked up by the next run.
-2. **Scrapes each ship once,** my-ships first, with a 3–8 second pause between ships. With about 150 ships, a run takes roughly 25–35 minutes. Ships scraped successfully in the last `SKIP_RECENT_HOURS` (2) are skipped, so a manual run followed by a timer run doesn't scrape twice.
-3. **Stops early** if MarineTraffic blocks `MAX_CONSECUTIVE_BLOCKS` (3) ships in a row, after `MAX_RUN_MINUTES` (240), or on shutdown. A shutdown first finishes the ship in progress.
+2. **Scrapes the ships that are due,** my-ships first, in batches of `BATCH_SIZE` (20) ships. There's a 3–8 second pause between ships and about `BATCH_GAP_SECONDS` (240, randomised ±25%) between batches, and each batch starts a fresh MarineTraffic session. With about 150 ships, a run takes roughly 45–60 minutes. Two kinds of ship are left out:
+   - Ships scraped successfully in the last `SKIP_RECENT_HOURS` (2), so a manual run followed by a timer run doesn't scrape twice.
+   - Ships that are not my-ships, were last seen moving slower than `STATIONARY_SPEED_KNOTS` (0.5), and were scraped in the last `STATIONARY_SKIP_HOURS` (20). A ship parked in port or at anchor is scraped once a day instead of twice. My-ships always get both runs.
+3. **Stops early** if MarineTraffic blocks `MAX_CONSECUTIVE_BLOCKS` (3) ships in a row, after `MAX_RUN_MINUTES` (240), after `MAX_REQUESTS_PER_RUN` (1500) requests, or on shutdown. A shutdown first finishes the ship in progress. After a block or rate limit it waits `BLOCK_COOLDOWN_SECONDS` (120, or the `Retry-After` the site sent if longer) and starts a fresh session. It never retries a blocked request.
 
-**Results:** every attempt is written to `scrape_log`. Each scrape's position is added to `positions`, so the history builds up a route of two points per day. A run that stops early, or in which every ship failed, exits with code 2. systemd then marks it as failed, and it shows up in `systemctl --failed`.
+**Results:** every attempt is written to `scrape_log`, with the HTTP status and a short failure kind (`blocked`, `rate_limited`, `challenge`, `not_found`, `server_error`, `network`). Each scrape's position is added to `positions`, so the history builds up a route of up to two points per day for moving ships. A run that stops early, or in which every ship failed, exits with code 2. systemd then marks it as failed, and it shows up in `systemctl --failed`.
 
-**Load on MarineTraffic:** about 5 requests per ship (4 vessel calls plus port lookups, cached for 24 hours). For about 150 ships that's roughly 1,500 requests a day, one ship at a time.
+**Load on MarineTraffic:** in normal running, 2 requests per ship (position and voyage). On top of that there is one vessel-page load per batch, and the vessel particulars (`general`, `summary`) are re-fetched only every `STATIC_REFRESH_HOURS` (168, so weekly). Ports are looked up once ever, because they're stored in `shippingport`. For about 150 ships that's roughly 600 requests a day, in short bursts of about 15 requests a minute for about 3 minutes at a time, with 4 minutes of silence between bursts.
 
 **Safety:**
 - **One run at a time:** a Postgres advisory lock stops a manual run and a timer run from overlapping.
@@ -99,15 +101,15 @@ python main.py track 314687 --geojson   # position history as a route
 python main.py export                   # dump all tables to ./export/*.csv
 ```
 
-## Data sources (per ship, per scrape)
+## Data sources (per ship)
 
-| Endpoint | Gives |
-|---|---|
-| `/en/vessels/{id}/general` | name, IMO, MMSI, call sign, flag, type, size, market |
-| `/en/vessels/{id}/summary` | the two summary sentences |
-| `/en/vessels/{id}/position` | lat/lon, speed, course, heading, draught, nav status, area, AIS source |
-| `/en/vessels/{id}/voyage` | departure/arrival ports & times, destination, ETA, progress |
-| `/en/ports/{id}/general` | port name, UN/LOCODE, country (cached for 24h) |
+| Endpoint | Gives | How often |
+|---|---|---|
+| `/en/vessels/{id}/position` | lat/lon, speed, course, heading, draught, nav status, area, AIS source | every run the ship is due |
+| `/en/vessels/{id}/voyage` | departure/arrival ports & times, destination, ETA, progress | every run the ship is due |
+| `/en/vessels/{id}/general` | name, IMO, MMSI, call sign, flag, type, size, market | when new, then every `STATIC_REFRESH_HOURS` |
+| `/en/vessels/{id}/summary` | the two summary sentences | when new, then every `STATIC_REFRESH_HOURS` |
+| `/en/ports/{id}/general` | port name, UN/LOCODE, country | once per port, then read from `shippingport` |
 
 ## Tables
 

@@ -240,6 +240,10 @@ TABLES = [
     # Mirrors chem-os's shipwithid.my_ship; my-ships are scraped first in each run.
     "ALTER TABLE ships ADD COLUMN IF NOT EXISTS my_ship SMALLINT NOT NULL DEFAULT 0",
     "CREATE INDEX IF NOT EXISTS idx_scrape_log_ship ON scrape_log (ship_id, scraped_at)",
+    # Why a scrape failed: the HTTP status (when there was one) and a short kind such as
+    # blocked, rate_limited, challenge, not_found, server_error, network.
+    "ALTER TABLE scrape_log ADD COLUMN IF NOT EXISTS http_status SMALLINT",
+    "ALTER TABLE scrape_log ADD COLUMN IF NOT EXISTS error_kind TEXT",
     "CREATE INDEX IF NOT EXISTS idx_voyages_ship_seen ON voyages (ship_id, last_seen_at)",
 ]
 

@@ -33,6 +33,19 @@ def _int(name, default, minimum=None):
     return value
 
 
+def _float(name, default, minimum=None):
+    raw = _str(name)
+    if raw is None:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        raise ConfigError(f"{name} must be a number, got {raw!r}")
+    if minimum is not None and value < minimum:
+        raise ConfigError(f"{name} must be >= {minimum}, got {value}")
+    return value
+
+
 def _bool(name, default):
     raw = _str(name)
     if raw is None:
@@ -63,6 +76,19 @@ class Settings:
     skip_recent_hours: int
     max_run_minutes: int
     max_consecutive_blocks: int
+    # ships are scraped in batches with a gap between them, so requests come in bursts
+    # of a few minutes rather than as one long stream
+    batch_size: int
+    batch_gap_seconds: int
+    # after a block or rate limit: wait this long, then continue with a fresh session
+    block_cooldown_seconds: int
+    # hard cap on HTTP requests to MarineTraffic in one run
+    max_requests_per_run: int
+    # vessel particulars (general + summary) are re-fetched this often, not on every run
+    static_refresh_hours: int
+    # a non-my-ship that is stationary is scraped at most once per this many hours (0 = off)
+    stationary_skip_hours: int
+    stationary_speed_knots: float
 
     # scraper
     scraper_proxy: str | None
@@ -110,6 +136,13 @@ def load_settings() -> Settings:
         skip_recent_hours=_int("SKIP_RECENT_HOURS", 2, minimum=0),
         max_run_minutes=_int("MAX_RUN_MINUTES", 240, minimum=10),
         max_consecutive_blocks=_int("MAX_CONSECUTIVE_BLOCKS", 3, minimum=1),
+        batch_size=_int("BATCH_SIZE", 20, minimum=1),
+        batch_gap_seconds=_int("BATCH_GAP_SECONDS", 240, minimum=0),
+        block_cooldown_seconds=_int("BLOCK_COOLDOWN_SECONDS", 120, minimum=0),
+        max_requests_per_run=_int("MAX_REQUESTS_PER_RUN", 1500, minimum=10),
+        static_refresh_hours=_int("STATIC_REFRESH_HOURS", 168, minimum=1),
+        stationary_skip_hours=_int("STATIONARY_SKIP_HOURS", 20, minimum=0),
+        stationary_speed_knots=_float("STATIONARY_SPEED_KNOTS", 0.5, minimum=0),
         scraper_proxy=_str("SCRAPER_PROXY"),
         scraper_timeout=_int("SCRAPER_TIMEOUT", 30, minimum=5),
         log_level=log_level,

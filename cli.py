@@ -47,8 +47,15 @@ def cmd_status(store: Store, args, settings):
     print(f"tracked:     {s['tracked']} ships ({s['tracked_my_ships']} my-ships)")
     print(f"last {args.hours}h:    {s['attempts']} attempts, {s['ok']} ok, {s['ships']} ships, "
           f"last attempt {s['last_attempt'] or 'never'}")
+    if s["failure_kinds"]:
+        kinds = ", ".join(
+            f"{k['kind']}{' (HTTP ' + str(k['http_status']) + ')' if k['http_status'] else ''} x{k['n']}"
+            for k in s["failure_kinds"]
+        )
+        print(f"failures:    {kinds}")
     for f in s["failures"]:
-        print(f"  failed {f['ship_id']} at {f['scraped_at']}: {(f['error'] or '')[:150]}")
+        status = f" [HTTP {f['http_status']}]" if f["http_status"] else ""
+        print(f"  failed {f['ship_id']} at {f['scraped_at']}{status}: {(f['error'] or '')[:150]}")
     return 0
 
 
