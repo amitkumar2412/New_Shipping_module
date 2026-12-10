@@ -5,6 +5,7 @@ particulars that never change are fetched only when due, port lookups are skippe
 ports we already store, and a block or rate limit is never retried on the spot.
 """
 import random
+import secrets
 import time
 from http import HTTPStatus
 
@@ -67,7 +68,12 @@ class MarineTrafficClient:
         if self.session is not None:
             self.session.close()
         # Chrome TLS fingerprint impersonation is what gets us past Cloudflare.
-        proxies = {"http": self.proxy, "https": self.proxy} if self.proxy else None
+        proxies = None
+        if self.proxy:
+            # "{session}" becomes a fresh id per session: sticky-session proxies keep one exit IP
+            # per id, so the cookies from the page load stay valid for the whole batch.
+            url = self.proxy.replace("{session}", secrets.token_hex(6))
+            proxies = {"http": url, "https": url}
         self.session = requests.Session(impersonate="chrome", proxies=proxies)
         self._warmed = False
 

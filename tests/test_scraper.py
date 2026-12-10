@@ -92,6 +92,24 @@ def test_page_is_loaded_once_per_session_not_per_ship(make_client):
     assert len([u for u in FakeSession.urls if "/ais/details/" in u]) == 2
 
 
+def test_proxy_session_placeholder_changes_per_session_and_stays_fixed_within_one(monkeypatch):
+    seen = []
+    monkeypatch.setattr(scraper.requests, "Session", lambda **kw: seen.append(kw["proxies"]) or FakeSession({}))
+    client = MarineTrafficClient(proxy="http://u-session-{session}:p@host:8080")
+    client.new_session()
+    urls = [p["https"] for p in seen]
+    assert all("{session}" not in u for u in urls)
+    assert urls[0] != urls[1]
+    assert seen[0]["http"] == seen[0]["https"]
+
+
+def test_proxy_without_placeholder_is_used_unchanged(monkeypatch):
+    seen = []
+    monkeypatch.setattr(scraper.requests, "Session", lambda **kw: seen.append(kw["proxies"]) or FakeSession({}))
+    MarineTrafficClient(proxy="http://u:p@host:8080")
+    assert seen == [{"http": "http://u:p@host:8080", "https": "http://u:p@host:8080"}]
+
+
 def test_failed_port_is_not_requested_again(make_client):
     routes = vessel_routes(7, {"departurePortId": 10})
     routes["/en/ports/10/general"] = [FakeResponse(404)]
